@@ -1,6 +1,7 @@
 import os
 import re
 import glob
+import time
 import asyncio
 import tempfile
 import threading
@@ -27,11 +28,13 @@ TOKEN = os.environ["BOT_TOKEN"]
 
 MAX_MB = int(os.environ.get("MAX_MB", "500"))
 MAX_BYTES = MAX_MB * 1024 * 1024
+MAX_LINKS = 25  # ek message mein zyada se zyada itne links
 URL_RE = re.compile(r"https?://\S+")
 HEIGHTS = [None, 1080, 720, 480, 360]  # None = original/best quality
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 LOCK = asyncio.Semaphore(1)
+JOBS = {}  # chat_id -> set of cancel events (for /stop)
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -42,6 +45,10 @@ MEDIA_RE = re.compile(
 )
 FILE_RE = re.compile(r"""file\s*:\s*["']([^"']+\.(?:m3u8|mp4)[^"']*)["']""", re.I)
 B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+class Cancelled(Exception):
+    """Raised when the user sends /stop."""
 
 
 class Ping(BaseHTTPRequestHandler):
@@ -67,9 +74,15 @@ def run_health_server():
 
 # ---------------- normal yt-dlp download ----------------
 
-def ytdlp_download(url, folder, headers=None, use_impersonate=True):
+def ytdlp_download(url, folder, cancel, headers=None, use_impersonate=True):
+    def hook(d):
+        if cancel.is_set():
+            raise Cancelled()
+
     last = len(HEIGHTS) - 1
     for i, h in enumerate(HEIGHTS):
+        if cancel.is_set():
+            raise Cancelled()
         for f in glob.glob(f"{folder}/*"):
             os.remove(f)
 
@@ -90,6 +103,7 @@ def ytdlp_download(url, folder, headers=None, use_impersonate=True):
             "quiet": True,
             "extractor_args": {"generic": {"impersonate": [""]}},
             "max_filesize": MAX_BYTES,
+            "progress_hooks": [hook],
         }
         if IMPERSONATE and use_impersonate:
             opts["impersonate"] = IMPERSONATE
@@ -252,9 +266,29 @@ def hls_variants(text, base):
     return [(u, h, w) for _, u, h, w in out]
 
 
-def hls_download(master_url, headers, folder):
+def run_ffmpeg(cmd, cancel):
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    waited = 0.0
+    while p.poll() is None:
+        if cancel.is_set():
+            p.kill()
+            p.wait()
+            raise Cancelled()
+        time.sleep(0.5)
+        waited += 0.5
+        if waited > 900:
+            p.kill()
+            p.wait()
+            raise Exception("ffmpeg timeout")
+    if p.returncode != 0:
+        raise Exception("ffmpeg failed")
+
+
+def hls_download(master_url, headers, folder, cancel):
     """Own HLS downloader using Chrome-like requests (when yt-dlp gets 403)."""
     def get(u):
+        if cancel.is_set():
+            raise Cancelled()
         status, body = http_get(u, headers)
         if status != 200:
             raise Exception(f"HTTP {status}")
@@ -266,6 +300,7 @@ def hls_download(master_url, headers, folder):
         ts_path = os.path.join(folder, "video.ts")
         try:
             text = master if var_url == master_url else get(var_url).decode("utf-8", "ignore")
+
             seq = re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", text)
             seq = int(seq.group(1)) if seq else 0
             cur_key = None
@@ -312,15 +347,17 @@ def hls_download(master_url, headers, folder):
                     f.write(data)
 
             out = os.path.join(folder, "video.mp4")
-            subprocess.run(
+            run_ffmpeg(
                 [FFMPEG, "-y", "-loglevel", "error", "-i", ts_path,
                  "-c", "copy", "-bsf:a", "aac_adtstoasc", out],
-                check=True, timeout=900,
+                cancel,
             )
             os.remove(ts_path)
             if os.path.getsize(out) > MAX_BYTES:
                 raise Exception(f"Over {MAX_MB} MB")
             return out, {"height": height, "width": width, "duration": duration}
+        except Cancelled:
+            raise
         except Exception as e:
             last_error = e
             for f in glob.glob(f"{folder}/*"):
@@ -328,61 +365,62 @@ def hls_download(master_url, headers, folder):
     raise Exception(f"HLS download failed: {last_error}")
 
 
-def download(url, folder):
+def download(url, folder, cancel):
     # 1) Normal way first (works for YouTube, Instagram, etc.)
     try:
-        return ytdlp_download(url, folder)
+        return ytdlp_download(url, folder, cancel)
+    except Cancelled:
+        raise
     except Exception as first_error:
+        if cancel.is_set():
+            raise Cancelled()
         resolved = resolve_embedded(url)
         if not resolved:
             raise first_error
         media_url, headers = resolved
 
     # 2) Hidden player link found: yt-dlp with proper headers
+    if cancel.is_set():
+        raise Cancelled()
     try:
-        return ytdlp_download(media_url, folder, headers=headers, use_impersonate=False)
+        return ytdlp_download(media_url, folder, cancel, headers=headers, use_impersonate=False)
+    except Cancelled:
+        raise
     except Exception:
-        pass
+        if cancel.is_set():
+            raise Cancelled()
 
     # 3) Own downloader (Chrome-like requests)
     if ".m3u8" in media_url:
-        return hls_download(media_url, headers, folder)
+        return hls_download(media_url, headers, folder, cancel)
     raise Exception("Video link mila par download nahi ho paya.")
 
 
 # ---------------- Telegram bot ----------------
-
-async def on_start(event):
-    await event.reply(
-        "Send me a video link and I'll send it in the best quality available.\n"
-        "Only download content you have the right to download."
-    )
-
-
-LINK_RE = re.compile(r"https?://[^\s<>\"']+")
-MAX_LINKS = int(os.environ.get("MAX_LINKS", "20"))
-
-
-def extract_links(text):
-    """All links in a message, in order, without duplicates."""
-    seen, out = set(), []
-    for u in LINK_RE.findall(text or ""):
-        u = u.rstrip(".,;:)]}>'\"")
-        key = u.rstrip("/")
-        if key not in seen:
-            seen.add(key)
-            out.append(u)
-    return out
-
-
-MAX_LINKS = 25  # ek message mein zyada se zyada itne links
-
 
 async def safe_edit(msg, text):
     try:
         await msg.edit(text)
     except Exception:
         pass
+
+
+async def on_start(event):
+    await event.reply(
+        "Send me a video link (ya ek saath kai links) and I'll send the best quality available.\n"
+        "Rokne ke liye /stop bhejo.\n"
+        "Only download content you have the right to download."
+    )
+
+
+async def on_stop(event):
+    active = JOBS.get(event.chat_id)
+    if not active:
+        await event.reply("Abhi koi kaam nahi chal raha.")
+        return
+    for ev in list(active):
+        ev.set()
+    await event.reply("Rok raha hun… jo chal raha tha wo band ho raha hai.")
 
 
 async def on_message(event, client):
@@ -397,44 +435,76 @@ async def on_message(event, client):
     skipped = max(0, len(urls) - MAX_LINKS)
     urls = urls[:MAX_LINKS]
     total = len(urls)
+
+    cancel = threading.Event()
+    JOBS.setdefault(event.chat_id, set()).add(cancel)
     status = await event.reply(
-        f"{total} links mile. Ek-ek karke bhejta hun…" if total > 1 else "Waiting in queue…"
+        f"{total} links mile. Ek-ek karke bhejta hun… (rokne ke liye /stop)"
+        if total > 1 else "Waiting in queue… (rokne ke liye /stop)"
     )
 
     sent = 0
     failed = []
-    for n, url in enumerate(urls, 1):
-        prefix = f"[{n}/{total}] " if total > 1 else ""
-        async with LOCK:
-            await safe_edit(status, f"{prefix}Downloading best quality… (thoda time lag sakta hai)")
-            with tempfile.TemporaryDirectory() as tmp:
-                try:
-                    path, info = await asyncio.to_thread(download, url, tmp)
-                    await safe_edit(status, f"{prefix}Uploading…")
-                    height = int(info.get("height") or 0)
-                    attrs = [DocumentAttributeVideo(
-                        duration=int(info.get("duration") or 0),
-                        w=int(info.get("width") or 0),
-                        h=height,
-                        supports_streaming=True,
-                    )]
-                    caption = (prefix + (f"{height}p" if height else "")).strip() or None
-                    await client.send_file(
-                        event.chat_id, path, caption=caption,
-                        attributes=attrs, supports_streaming=True,
-                    )
-                    sent += 1
-                except Exception as e:
-                    failed.append((n, url, str(e)[:150]))
+    try:
+        for n, url in enumerate(urls, 1):
+            if cancel.is_set():
+                break
+            prefix = f"[{n}/{total}] " if total > 1 else ""
+            async with LOCK:
+                if cancel.is_set():
+                    break
+                await safe_edit(status, f"{prefix}Downloading best quality… (/stop se roko)")
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                    try:
+                        path, info = await asyncio.to_thread(download, url, tmp, cancel)
+                        if cancel.is_set():
+                            raise Cancelled()
+                        await safe_edit(status, f"{prefix}Uploading… (/stop se roko)")
+                        height = int(info.get("height") or 0)
+                        attrs = [DocumentAttributeVideo(
+                            duration=int(info.get("duration") or 0),
+                            w=int(info.get("width") or 0),
+                            h=height,
+                            supports_streaming=True,
+                        )]
+                        caption = (prefix + (f"{height}p" if height else "")).strip() or None
+                        upload = asyncio.create_task(client.send_file(
+                            event.chat_id, path, caption=caption,
+                            attributes=attrs, supports_streaming=True,
+                        ))
+                        while True:
+                            done, _ = await asyncio.wait({upload}, timeout=0.5)
+                            if done:
+                                break
+                            if cancel.is_set():
+                                upload.cancel()
+                                await asyncio.gather(upload, return_exceptions=True)
+                                raise Cancelled()
+                        upload.result()
+                        sent += 1
+                    except Cancelled:
+                        break
+                    except Exception as e:
+                        failed.append((n, url, str(e)[:150]))
+    finally:
+        stopped = cancel.is_set()
+        active = JOBS.get(event.chat_id)
+        if active is not None:
+            active.discard(cancel)
+            if not active:
+                JOBS.pop(event.chat_id, None)
 
     if total == 1:
-        if failed:
+        if stopped:
+            await safe_edit(status, "Stop kar diya.")
+        elif failed:
             await safe_edit(status, f"Failed: {failed[0][2]}")
         else:
             await status.delete()
         return
 
-    summary = f"Done: {sent}/{total} videos bheje gaye."
+    summary = (f"Stop kar diya. {sent}/{total} videos bheje gaye." if stopped
+               else f"Done: {sent}/{total} videos bheje gaye.")
     if skipped:
         summary += f"\n{skipped} extra links chhod diye (limit {MAX_LINKS})."
     if failed:
@@ -448,6 +518,7 @@ async def main():
     client = TelegramClient(StringSession(), API_ID, API_HASH)
     await client.start(bot_token=TOKEN)
     client.add_event_handler(on_start, events.NewMessage(incoming=True, pattern=r"^/start"))
+    client.add_event_handler(on_stop, events.NewMessage(incoming=True, pattern=r"^/stop"))
     client.add_event_handler(
         lambda e: on_message(e, client),
         events.NewMessage(incoming=True, func=lambda e: e.is_private),
